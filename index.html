@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Мій трекер</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef4f6;--card:#fff;--ink:#14323d;--accent:#17708a;--bad:#b3362d}
+@media(prefers-color-scheme:dark){:root{--bg:#0f2028;--card:#18303a;--ink:#e6f1f4;--accent:#4bb4d0;--bad:#ff8a80}}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,sans-serif}
+main{max-width:420px;margin:auto;padding:20px;text-align:center}
+h1{font-size:24px}
+button{font:inherit;width:100%;padding:14px;margin:6px 0;border:0;border-radius:12px;background:var(--accent);color:var(--bg);font-weight:600}
+button:disabled{opacity:.4}
+#ring{width:170px;height:170px;margin:16px auto;border-radius:50% 50% 46% 46%;background:var(--card);border:10px solid var(--accent);display:grid;place-items:center;padding:8px;font-weight:600}
+#ring.lost{border-color:var(--bad);color:var(--bad)}
+ul{list-style:none;padding:0;text-align:left}
+li{background:var(--card);padding:10px 12px;border-radius:10px;margin:6px 0}
+a{color:var(--accent)}
+details{text-align:left;margin:12px 0}
+label{display:block;margin:10px 0}
+input[type=text],select{font:inherit;width:100%;padding:8px;box-sizing:border-box}
+</style>
+</head>
+<body>
+<main>
+<h1 id="title">Мій трекер</h1>
+<div id="ring">Не підключено</div>
+<p id="info">Увімкніть Bluetooth і геолокацію, натисніть кнопку на трекері.</p>
+<button id="connect">Підключити трекер</button>
+<button id="beep" disabled>Подзвонити на трекер</button>
+<button id="stop" disabled>Вимкнути сигнал трекера</button>
+<button id="save">Запам’ятати це місце</button>
+<button id="quiet">Вимкнути сигнал телефону</button>
+<details>
+<summary>Налаштування</summary>
+<label>До чого прикріплений трекер<input type="text" id="name" placeholder="Ключі"></label>
+<label><input type="checkbox" id="alerts" checked> Сигнал при втраті зв’язку</label>
+<label>Чекати перед сигналом<select id="delay"><option value="0">Не чекати</option><option value="10" selected>10 секунд</option><option value="30">30 секунд</option></select></label>
+<label>Кнопка на трекері<select id="button"><option value="ring">Дзвонить телефон</option><option value="save">Запам’ятовує місце</option></select></label>
+<button id="home">Тут мій дім (не сигналити поруч)</button>
+<button id="nohome">Забути дім</button>
+<button id="test">Перевірити сигнал телефону</button>
+</details>
+<h2>Історія місць</h2>
+<ul id="log"></ul>
+<button id="share">Поділитися останнім місцем</button>
+<button id="clear">Очистити історію</button>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let device, alertChar, audio, alarm, lock;
+
+function status(text, lost) {
+  $('ring').textContent = text;
+  $('ring').classList.toggle('lost', !!lost);
+}
+function enable(on) { $('beep').disabled = $('stop').disabled = !on; }
+
+function ring() {
+  quiet();
+  const tone = () => {
+    const o = audio.createOscillator();
+    o.frequency.value = 1400;
+    o.connect(audio.destination);
+    o.start(); o.stop(audio.currentTime + 0.4);
+    navigator.vibrate?.(400);
+  };
+  tone(); alarm = setInterval(tone, 800);
+}
+function quiet() { clearInterval(alarm); navigator.vibrate?.(0); }
+
+function load(key, fallback) {
+  try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
+  catch { return fallback; }
+}
+function store(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
+}
+const read = () => load('places', []);
+const map = p => `https://maps.google.com/?q=${p.lat},${p.lon}`;
+function show() {
+  $('log').innerHTML = read().map(p =>
+    `<li>${p.why}<br>${p.time}<br><a href="${map(p)}" target="_blank">Показати на карті</a></li>`
+  ).join('') || '<li>Поки порожньо</li>';
+}
+const where = () => new Promise(done => navigator.geolocation.getCurrentPosition(
+  pos => done({lat: pos.coords.latitude, lon: pos.coords.longitude}),
+  () => { $('info').textContent = 'Не вдалося визначити місце. Дозвольте геолокацію.'; done(null); },
+  {enableHighAccuracy: true, timeout: 15000}));
+function keep(why, pos, time = new Date().toLocaleString('uk-UA')) {
+  if (!pos) return;
+  store('places', [{why, time, ...pos}, ...read()].slice(0, 20));
+  show();
+}
+const savePlace = async why => keep(why, await where());
+function atHome(pos) {
+  const h = load('home', null);
+  if (!h || !pos) return false;
+  const dy = (pos.lat - h.lat) * 111320;
+  const dx = (pos.lon - h.lon) * 111320 * Math.cos(h.lat * Math.PI / 180);
+  return Math.hypot(dx, dy) < 100;
+}
+
+async function link() {
+  const gatt = await device.gatt.connect();
+  alertChar = null;
+  try {
+    const s = await gatt.getPrimaryService(0x1802);
+    alertChar = await s.getCharacteristic(0x2a06);
+  } catch {}
+  try {
+    const s = await gatt.getPrimaryService(0xffe0);
+    const c = await s.getCharacteristic(0xffe1);
+    c.oncharacteristicvaluechanged = () => {
+      if ($('button').value === 'save') { savePlace('Кнопка на трекері'); navigator.vibrate?.(200); }
+      else { ring(); status('Трекер шукає телефон'); }
+    };
+    await c.startNotifications();
+  } catch {}
+  let battery = '';
+  try {
+    const s = await gatt.getPrimaryService(0x180f);
+    const c = await s.getCharacteristic(0x2a19);
+    const level = (await c.readValue()).getUint8(0);
+    battery = `Батарейка: ${level}%` + (level < 20 ? '. Час замінити CR2032.' : '');
+  } catch {}
+  quiet();
+  status('Трекер поруч');
+  enable(!!alertChar);
+  $('info').textContent = alertChar ? battery : 'Цей трекер не відповідає на стандартну команду дзвінка.';
+}
+
+async function lost() {
+  const current = device;
+  const time = new Date().toLocaleString('uk-UA');
+  const position = where();
+  enable(false);
+  status('Зв’язок перервано');
+  const deadline = Date.now() + $('delay').value * 1000;
+  while (Date.now() < deadline) {
+    try { await link(); return; } catch {}
+    await new Promise(r => setTimeout(r, 2000));
+    if (current !== device || device.gatt.connected) return;
+  }
+  const pos = await position;
+  if (current !== device || device.gatt.connected) return;
+  keep('Тут втрачено зв’язок', pos, time);
+  status('Зв’язок втрачено!', true);
+  if ($('alerts').checked && !atHome(pos)) ring();
+  for (let i = 0; i < 30; i++) {
+    await new Promise(r => setTimeout(r, 4000));
+    if (current !== device || device.gatt.connected) return;
+    try { await link(); return; } catch {}
+  }
+}
+
+async function keepAwake() {
+  try { lock = await navigator.wakeLock.request('screen'); } catch {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && device) keepAwake();
+});
+
+$('connect').onclick = async () => {
+  if (!navigator.bluetooth) {
+    $('info').textContent = 'Відкрийте цю сторінку в Chrome на Android через https.';
+    return;
+  }
+  audio ||= new AudioContext();
+  try {
+    const found = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true, optionalServices: [0x1802, 0xffe0, 0x180f]
+    });
+    if (device) {
+      device.removeEventListener('gattserverdisconnected', lost);
+      device.gatt.disconnect();
+    }
+    device = found;
+    device.addEventListener('gattserverdisconnected', lost);
+    status('Підключення…');
+    await link();
+    keepAwake();
+  } catch (e) {
+    status('Не підключено');
+    $('info').textContent = 'Не вдалося підключитися. Спробуйте ще раз ближче до трекера.';
+  }
+};
+const send = level => alertChar?.writeValueWithoutResponse(new Uint8Array([level]))
+  .catch(() => $('info').textContent = 'Команду не надіслано.');
+$('beep').onclick = () => send(2);
+$('stop').onclick = () => send(0);
+$('quiet').onclick = quiet;
+$('save').onclick = () => savePlace('Збережено вручну');
+const title = () => $('title').textContent = $('name').value || 'Мій трекер';
+for (const id of ['name', 'alerts', 'delay', 'button']) {
+  const el = $(id), prop = el.type === 'checkbox' ? 'checked' : 'value';
+  el[prop] = load(id, el[prop]);
+  el.onchange = () => { store(id, el[prop]); title(); };
+}
+$('home').onclick = async () => {
+  const pos = await where();
+  if (pos) { store('home', pos); $('info').textContent = 'Дім збережено.'; }
+};
+$('nohome').onclick = () => { store('home', null); $('info').textContent = 'Дім забуто.'; };
+$('test').onclick = () => { audio ||= new AudioContext(); ring(); setTimeout(quiet, 2500); };
+$('clear').onclick = () => { store('places', []); show(); };
+$('share').onclick = async () => {
+  const p = read()[0];
+  if (!p) { $('info').textContent = 'Ще немає збережених місць.'; return; }
+  const text = `${$('title').textContent}: ${map(p)}`;
+  try {
+    if (navigator.share) await navigator.share({text});
+    else { await navigator.clipboard.writeText(text); $('info').textContent = 'Посилання скопійовано.'; }
+  } catch {}
+};
+title();
+show();
+</script>
+</body>
+</html>
